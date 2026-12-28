@@ -84,6 +84,11 @@ def fa3(src: Path, nvcc: tuple[int, int]) -> str:
 
 DEEPGEMM_GATE = """if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.3)
   list(APPEND DEEPGEMM_SUPPORT_ARCHS "9.0a")"""
+# Since v0.35.0 deepgemm.cmake lists its archs per minimum compiler (cmake/utils.cmake's
+# cuda_archs_for_compiler: each `x.y:` line applies from that nvcc on, a version may repeat).
+DEEPGEMM_GATE_V035 = """cuda_archs_for_compiler(DEEPGEMM_ARCHS "${CUDA_ARCHS}"
+  12.3: 9.0a
+"""
 
 
 def deepgemm(src: Path, nvcc: tuple[int, int]) -> str:
@@ -91,12 +96,18 @@ def deepgemm(src: Path, nvcc: tuple[int, int]) -> str:
         return "deepgemm: CUDA >= 12.9, unchanged"
     cmake = src / "cmake" / "external_projects" / "deepgemm.cmake"
     text = cmake.read_text()
-    patched = DEEPGEMM_GATE.replace("EQUAL 12.3)", "EQUAL 12.9)")
-    if patched in text:
-        return "deepgemm: already left out below CUDA 12.9"
-    if DEEPGEMM_GATE not in text:
+    for gate, old, new in (
+        (DEEPGEMM_GATE, "EQUAL 12.3)", "EQUAL 12.9)"),
+        (DEEPGEMM_GATE_V035, "12.3: 9.0a", "12.9: 9.0a"),
+    ):
+        patched = gate.replace(old, new)
+        if patched in text:
+            return "deepgemm: already left out below CUDA 12.9"
+        if gate in text:
+            break
+    else:
         raise SystemExit("deepgemm: deepgemm.cmake's sm90 gate changed upstream: look at it again")
-    cmake.write_text(text.replace(DEEPGEMM_GATE, patched, 1))
+    cmake.write_text(text.replace(gate, patched, 1))
     return "deepgemm: left out below CUDA 12.9 (deepgemm.cmake sm90 gate 12.3 -> 12.9)"
 
 
@@ -134,6 +145,37 @@ QWEN3_AUDIO_VALID = """        b, c, f, t = padded_embed.size()
             valid_positions
         ].to(hidden_states.dtype)
 """
+# Since v0.35.0 the encoder gathers the valid rows with host-built flat indices over (b, t)
+# (`valid_token_indices`), after conv_out and the positional embedding: same change, on them.
+QWEN3_AUDIO_PADDED_V035 = """        b, c, f, t = padded_embed.size()
+        padded_embed = self.conv_out(
+            padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f)
+        )
+
+        # Add positional embedding
+        positional_embedding = (
+            self.positional_embedding.positional_embedding[: padded_embed.shape[1], :]
+            .unsqueeze(0)
+            .to(padded_embed.dtype)
+        )
+        padded_embed = padded_embed + positional_embedding
+
+        # Gather the unpadded tokens with host-built indices: a boolean-mask
+        # index would read the output size back from the device.
+        hidden_states = padded_embed.flatten(0, 1).index_select(0, valid_token_indices)
+"""
+QWEN3_AUDIO_VALID_V035 = """        b, c, f, t = padded_embed.size()
+        padded_embed = padded_embed.permute(0, 3, 1, 2).contiguous().view(b, t, c * f)
+
+        # gladia: conv_out (LoRA-wrapped with enable_tower_connector_lora) projects the valid
+        # rows only, as the tower's LoRA mapping counts them (vllm-project/vllm#61608)
+        hidden_states = self.conv_out(
+            padded_embed.flatten(0, 1).index_select(0, valid_token_indices)
+        )
+        hidden_states = hidden_states + self.positional_embedding.positional_embedding[
+            valid_token_indices % t
+        ].to(hidden_states.dtype)
+"""
 # upstream's own fix (vllm-project/vllm#63379), once merged
 QWEN3_AUDIO_UPSTREAM = "# Tower LoRA mappings contain only valid rows, not chunk padding."
 
@@ -144,14 +186,20 @@ def qwen3_audio_lora(src: Path, nvcc: tuple[int, int]) -> str:
     text = path.read_text()
     if QWEN3_AUDIO_UPSTREAM in text:
         return "qwen3_audio_lora: upstream has the fix, unchanged"
-    if QWEN3_AUDIO_VALID in text:
+    if QWEN3_AUDIO_VALID in text or QWEN3_AUDIO_VALID_V035 in text:
         return "qwen3_audio_lora: already applied"
-    if QWEN3_AUDIO_PADDED not in text:
+    for padded, valid in (
+        (QWEN3_AUDIO_PADDED, QWEN3_AUDIO_VALID),
+        (QWEN3_AUDIO_PADDED_V035, QWEN3_AUDIO_VALID_V035),
+    ):
+        if padded in text:
+            break
+    else:
         raise SystemExit(
             "qwen3_audio_lora: the Qwen3 audio encoder's conv_out block changed upstream: "
             "look at it again"
         )
-    path.write_text(text.replace(QWEN3_AUDIO_PADDED, QWEN3_AUDIO_VALID, 1))
+    path.write_text(text.replace(padded, valid, 1))
     return "qwen3_audio_lora: conv_out projects the valid rows only (tower LoRA mapping)"
 
 
