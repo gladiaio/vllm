@@ -31,6 +31,10 @@ at, never skipped silently.
    before `conv_out` and the positional embedding is taken at their positions: the same values
    without a LoRA, the right ones with it (upstream's fix, open as vllm-project/vllm#63379, does
    the same on main). Applied for every toolkit; skipped once upstream has the fix.
+5. Inkling2 (csrc/inkling2/, since v0.36.0): its conv-mix kernels copy to shared memory with
+   cp.async.bulk, which the ptxas of CUDA < 12.8 refuses ("State space incorrect"), while its
+   optional_cuda_sources line builds it for sm90a with no CUDA floor. Below 12.8 it gets a 12.8
+   floor and is left out (VLLM_ENABLE_INKLING2_KERNELS unset). Gladia does not serve Inkling2.
 """
 
 from __future__ import annotations
@@ -46,6 +50,9 @@ COOPERATIVE_GATE = """     DEFINED CMAKE_CUDA_COMPILER_VERSION AND
 
 COOPERATIVE_SOURCES = "optional_cuda_sources(cooperative_topk\n"
 COOPERATIVE_SOURCES_GATE = COOPERATIVE_SOURCES + "      ARCHS 12.0: 9.0a "
+
+INKLING2_SOURCES = "optional_cuda_sources(inkling2\n"
+INKLING2_GATE = INKLING2_SOURCES + "    ARCHS 9.0a "
 
 
 def version(text: str) -> tuple[int, int]:
@@ -87,6 +94,26 @@ def cooperative_topk_sources(src: Path) -> str:
         )
     cmake.write_text(text.replace(COOPERATIVE_SOURCES_GATE, patched, 1))
     return "; optional_cuda_sources 12.0 -> 12.8"
+
+
+def inkling2(src: Path, nvcc: tuple[int, int]) -> str:
+    """Since v0.36.0 its conv-mix kernels use bulk copies to shared memory, which ptxas only
+    accepts from CUDA 12.8, and its ARCHS line has no CUDA floor. We do not serve Inkling2."""
+    if nvcc >= (12, 8):
+        return "inkling2: CUDA >= 12.8, unchanged"
+    cmake = src / "CMakeLists.txt"
+    text = cmake.read_text()
+    if INKLING2_SOURCES not in text:
+        return "inkling2: not in this vLLM, unchanged"
+    patched = INKLING2_GATE.replace("ARCHS ", "ARCHS 12.8: ")
+    if patched in text:
+        return "inkling2: already left out below CUDA 12.8"
+    if INKLING2_GATE not in text:
+        raise SystemExit(
+            "inkling2: optional_cuda_sources' ARCHS line changed upstream: look at it again"
+        )
+    cmake.write_text(text.replace(INKLING2_GATE, patched, 1))
+    return "inkling2: left out below CUDA 12.8 (optional_cuda_sources gets a 12.8: floor)"
 
 
 FA3_GATE = """    if USE_PRECOMPILED_EXTENSIONS or (
@@ -231,7 +258,7 @@ def qwen3_audio_lora(src: Path, nvcc: tuple[int, int]) -> str:
 
 def main() -> int:
     src, nvcc = Path(sys.argv[1]), version(sys.argv[2])
-    for change in (cooperative_topk, fa3, deepgemm, qwen3_audio_lora):
+    for change in (cooperative_topk, inkling2, fa3, deepgemm, qwen3_audio_lora):
         print(f"patch: {change(src, nvcc)}")
     return 0
 
