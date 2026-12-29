@@ -65,7 +65,9 @@ def cooperative_topk(src: Path, nvcc: tuple[int, int]) -> str:
         cmake.write_text(text.replace(COOPERATIVE_GATE, patched, 1))
         done = "cooperative_topk: left out below CUDA 12.8 (CMakeLists.txt gate 12.0 -> 12.8)"
     else:
-        raise SystemExit("cooperative_topk: CMakeLists.txt's gate changed upstream: look at it again")
+        raise SystemExit(
+            "cooperative_topk: CMakeLists.txt's gate changed upstream: look at it again"
+        )
     return done + cooperative_topk_sources(src)
 
 
