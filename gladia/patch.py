@@ -9,7 +9,8 @@ at, never skipped silently.
 1. cooperative_topk (csrc/cooperative_topk.cuh, the DSA indexer's top-k of DeepSeek-V3.2 / V4 and
    Qwen4-Exp) calls the cuda::ptx overloads with `sem_relaxed` (mbarrier_try_wait_parity,
    mbarrier_arrive_expect_tx) and cp_async_bulk(space_shared, ...), which the CCCL of CUDA < 12.8
-   does not have, while CMakeLists.txt builds it from CUDA 12.0. Below 12.8 it is left out, as
+   does not have, while CMakeLists.txt builds it from CUDA 12.0 (and, since v0.36.0, its
+   optional_cuda_sources into _C_stable_libtorch too). Below 12.8 it is left out, as
    upstream does when no target architecture fits it (VLLM_ENABLE_COOPERATIVE_TOPK unset: the op
    is not registered). None of Gladia's engines runs a DSA indexer model.
 2. FA3 (vllm-flash-attn's Hopper kernels, `_vllm_fa3_C`): nvcc 12.6.3 segfaults on
@@ -43,6 +44,9 @@ COOPERATIVE_GATE = """     DEFINED CMAKE_CUDA_COMPILER_VERSION AND
     if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
       cuda_archs_loose_intersection(COOPERATIVE_TOPK_ARCHS"""
 
+COOPERATIVE_SOURCES = "optional_cuda_sources(cooperative_topk\n"
+COOPERATIVE_SOURCES_GATE = COOPERATIVE_SOURCES + "      ARCHS 12.0: 9.0a "
+
 
 def version(text: str) -> tuple[int, int]:
     major, minor = text.split(".")[:2]
@@ -56,11 +60,31 @@ def cooperative_topk(src: Path, nvcc: tuple[int, int]) -> str:
     text = cmake.read_text()
     patched = COOPERATIVE_GATE.replace("EQUAL 12.0)", "EQUAL 12.8)")
     if patched in text:
-        return "cooperative_topk: already left out below CUDA 12.8"
-    if COOPERATIVE_GATE not in text:
+        done = "cooperative_topk: already left out below CUDA 12.8"
+    elif COOPERATIVE_GATE in text:
+        cmake.write_text(text.replace(COOPERATIVE_GATE, patched, 1))
+        done = "cooperative_topk: left out below CUDA 12.8 (CMakeLists.txt gate 12.0 -> 12.8)"
+    else:
         raise SystemExit("cooperative_topk: CMakeLists.txt's gate changed upstream: look at it again")
-    cmake.write_text(text.replace(COOPERATIVE_GATE, patched, 1))
-    return "cooperative_topk: left out below CUDA 12.8 (CMakeLists.txt gate 12.0 -> 12.8)"
+    return done + cooperative_topk_sources(src)
+
+
+def cooperative_topk_sources(src: Path) -> str:
+    """Since v0.36.0 the kernel is also built into _C_stable_libtorch by optional_cuda_sources,
+    whose `12.0:` line enables it from nvcc 12.0 whatever the gate above says."""
+    cmake = src / "CMakeLists.txt"
+    text = cmake.read_text()
+    if COOPERATIVE_SOURCES not in text:
+        return ""
+    patched = COOPERATIVE_SOURCES_GATE.replace("12.0:", "12.8:")
+    if patched in text:
+        return "; sources already left out"
+    if COOPERATIVE_SOURCES_GATE not in text:
+        raise SystemExit(
+            "cooperative_topk: optional_cuda_sources' ARCHS line changed upstream: look at it again"
+        )
+    cmake.write_text(text.replace(COOPERATIVE_SOURCES_GATE, patched, 1))
+    return "; optional_cuda_sources 12.0 -> 12.8"
 
 
 FA3_GATE = """    if USE_PRECOMPILED_EXTENSIONS or (
